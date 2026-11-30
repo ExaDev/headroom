@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
           ssh-key: ${{ secrets.DEPLOY_KEY }}
       # The reconcile/upstream- prefix is the one CI and the changelog guard already treat as a branch that merges upstream.
-      - uses: ExaDev/sync-upstream@b74c5d80f9268af40cc1ace6e1c9495811846088
+      - uses: ExaDev/sync-upstream@09a8994f997703e89b69ea743538397055dcb77d
         with:
           trunk: main
           upstream-url: https://github.com/headroomlabs-ai/headroom.git
