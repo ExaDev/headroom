@@ -1,0 +1,33 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "43 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      # The deploy key pushes the branch, so CI runs on it; a push made with the workflow token starts no workflow.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+      # The reconcile/upstream- prefix is the one CI and the changelog guard already treat as a branch that merges upstream.
+      - uses: ExaDev/sync-upstream@b74c5d80f9268af40cc1ace6e1c9495811846088
+        with:
+          trunk: main
+          upstream-url: https://github.com/headroomlabs-ai/headroom.git
+          upstream-branch: main
+          branch-prefix: reconcile/upstream-

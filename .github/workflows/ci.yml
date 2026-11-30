@@ -15,7 +15,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A reconcile branch is pushed by a deploy key so that CI runs on it; a pull request opened with the workflow token starts no pull_request run.
+    branches: [main, 'reconcile/upstream-**']
   pull_request:
     branches: [main]
     paths-ignore:
@@ -767,3 +768,20 @@ jobs:
           BASH_PREFIX="$(brew --prefix bash)"
           export PATH="$BASH_PREFIX/bin:$PATH"
           pytest tests/test_install/test_native_installers.py -q
+
+  # One check that fails only when a job failed or was cancelled, for merge-when-green to wait on. A job skipped by the path filter is not a failure.
+  required-checks:
+    name: Required Checks
+    if: always()
+    needs: [changes, lint, build-wheel, build-wheel-windows, test-windows-newline, python-314-wheels, prefetch-model, test, test-extras, test-agno, test-dashboard-ui, commitlint, build, workflow-validation, docker-native-e2e, windows-native-wrapper, windows-tool-result-interceptors, macos-native-wrapper]
+    runs-on: ubuntu-latest
+    steps:
+      - name: No job failed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            case "$result" in
+              failure|cancelled) echo "A job finished as $result."; exit 1 ;;
+            esac
+          done
