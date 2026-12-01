@@ -1005,62 +1005,6 @@ async def test_download_and_upload_openai_file_helpers() -> None:
 
 
 @pytest.mark.asyncio
-async def test_store_google_batch_context_persists_transformed_requests(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stored_contexts: list[object] = []
-
-    class FakeBatchContext:
-        def __init__(self, **kwargs) -> None:  # noqa: ANN003
-            self.kwargs = kwargs
-            self.requests: list[object] = []
-
-        def add_request(self, request) -> None:  # noqa: ANN001
-            self.requests.append(request)
-
-    class FakeBatchRequestContext:
-        def __init__(self, **kwargs) -> None:  # noqa: ANN003
-            self.kwargs = kwargs
-
-    class FakeStore:
-        async def store(self, context) -> None:  # noqa: ANN001
-            stored_contexts.append(context)
-
-    monkeypatch.setitem(
-        sys.modules,
-        "headroom.ccr",
-        SimpleNamespace(
-            BatchContext=FakeBatchContext,
-            BatchRequestContext=FakeBatchRequestContext,
-            get_batch_context_store=lambda: FakeStore(),
-        ),
-    )
-
-    handler = DummyBatchHandler()
-    await handler._store_google_batch_context(
-        "batches/123",
-        [
-            {
-                "metadata": {"key": "req-1"},
-                "request": {
-                    "contents": [{"parts": [{"text": "hello"}]}],
-                    "systemInstruction": {"parts": [{"text": "system"}]},
-                    "tools": [{"name": "tool"}],
-                },
-            }
-        ],
-        "gemini-2.0",
-        "api-key",
-    )
-
-    context = stored_contexts[0]
-    assert context.kwargs["batch_id"] == "batches/123"
-    assert context.requests[0].kwargs["custom_id"] == "req-1"
-    assert context.requests[0].kwargs["messages"] == [{"role": "user", "content": "hello"}]
-    assert context.requests[0].kwargs["system_instruction"] == "system"
-
-
-@pytest.mark.asyncio
 async def test_handle_google_batch_results_passes_through_early_exit_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1189,6 +1133,106 @@ async def test_handle_google_batch_results_processes_completed_results(
 
 
 @pytest.mark.asyncio
+async def test_handle_google_batch_results_accepts_the_route_batch_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GET /v1beta/batches/{batch_name}` hands the handler only the id.
+
+    The upstream URL and the stored batch context both need the full
+    `batches/<id>` resource name; forwarding `/v1beta/<id>` is a 404 upstream.
+    """
+    looked_up: list[str] = []
+    processed_calls: list[str] = []
+
+    class FakeStore:
+        async def get(self, batch_name):  # noqa: ANN001
+            looked_up.append(batch_name)
+            return SimpleNamespace(batch_name=batch_name)
+
+    class FakeProcessor:
+        def __init__(self, http_client) -> None:  # noqa: ANN001
+            self.http_client = http_client
+
+        async def process_results(self, batch_name, results, provider):  # noqa: ANN001
+            processed_calls.append(batch_name)
+            return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "headroom.ccr",
+        SimpleNamespace(
+            BatchResultProcessor=FakeProcessor,
+            get_batch_context_store=lambda: FakeStore(),
+        ),
+    )
+
+    handler = DummyBatchHandler()
+    handler.config.ccr_inject_tool = True
+    handler.http_client.get_response = FakeResponse(
+        status_code=200,
+        content=b"{}",
+        json_data={
+            "metadata": {"state": "SUCCEEDED"},
+            "response": {"responses": [{"id": "raw-1"}]},
+        },
+    )
+
+    await handler.handle_google_batch_results(
+        FakeRequest(
+            "{}", headers={"x-goog-api-key": "secret"}, method="GET", path="/v1beta/batches/b1"
+        ),
+        "b1",
+    )
+
+    assert (
+        handler.http_client.gets[-1]["url"] == "https://gemini.example/v1beta/batches/b1?key=secret"
+    )
+    assert looked_up == ["batches/b1"]
+    assert processed_calls == ["batches/b1"]
+
+
+def test_google_batch_get_route_forwards_the_batch_resource_path() -> None:
+    """Through the real router: polling a batch reaches `/v1beta/batches/<id>`.
+
+    This is the request google-genai's `client.batches.get(name="batches/<id>")`
+    sends. Before the fix the proxy forwarded `/v1beta/<id>` and returned 404.
+    """
+    httpx = pytest.importorskip("httpx")
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    upstream_urls: list[str] = []
+    batch = {"name": "batches/b1", "metadata": {"state": "BATCH_STATE_RUNNING"}}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        upstream_urls.append(str(request.url))
+        if request.url.path == "/v1beta/batches/b1":
+            return httpx.Response(200, json=batch)
+        return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND"}})
+
+    app = create_app(
+        ProxyConfig(
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+        )
+    )
+    with TestClient(app) as client:
+        client.app.state.proxy.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream)
+        )
+        response = client.get("/v1beta/batches/b1", headers={"x-goog-api-key": "secret"})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == batch
+    assert len(upstream_urls) == 1
+    assert upstream_urls[0].endswith("/v1beta/batches/b1?key=secret")
+
+
+@pytest.mark.asyncio
 async def test_google_batch_passthrough_helpers_forward_and_track_metrics() -> None:
     handler = DummyBatchHandler()
     handler.http_client.post_response = FakeResponse(
@@ -1299,11 +1343,6 @@ async def test_handle_google_batch_create_success_and_failure_paths(
 
     monkeypatch.setitem(sys.modules, "headroom.ccr", SimpleNamespace(CCRToolInjector=FakeInjector))
 
-    stored: list[tuple[str, list[dict[str, object]], str, str | None]] = []
-
-    async def fake_store(batch_name, requests_list, model, api_key):  # noqa: ANN001
-        stored.append((batch_name, requests_list, model, api_key))
-
     async def fake_retry(method, url, headers, body, **kwargs):  # noqa: ANN001
         return FakeResponse(
             status_code=200,
@@ -1333,7 +1372,6 @@ async def test_handle_google_batch_create_success_and_failure_paths(
 
     monkeypatch.setattr("headroom.proxy.helpers._read_request_json", good_payload)
     monkeypatch.setattr(handler, "_retry_request", fake_retry)
-    monkeypatch.setattr(handler, "_store_google_batch_context", fake_store)
 
     response = await handler.handle_google_batch_create(
         FakeRequest("{}", headers={"x-goog-api-key": "secret"}),
@@ -1343,9 +1381,6 @@ async def test_handle_google_batch_create_success_and_failure_paths(
     assert dict(response.headers)["x-upstream"] == "1"
     assert handler.metrics.record_calls[-1]["provider"] == "google"
     assert handler.metrics.record_calls[-1]["tokens_saved"] == 60
-    assert stored[0][0] == "batches/123"
-    assert stored[0][2:] == ("gemini-pro", "secret")
-    assert stored[0][1][0]["metadata"] == {"key": "req-1"}
 
     async def broken_retry(method, url, headers, body, **kwargs):  # noqa: ANN001
         raise RuntimeError("forward failed")
@@ -1671,59 +1706,6 @@ async def test_batch_helper_methods_and_openai_file_error_branches() -> None:
     handler.http_client.raise_get = None
     handler.http_client.post_response = FakeResponse(status_code=200, json_data={})
     assert await handler._upload_openai_file("{}", "missing-id.jsonl", {}) is None
-
-
-@pytest.mark.asyncio
-async def test_store_google_batch_context_without_system_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stored_contexts: list[object] = []
-
-    class FakeBatchContext:
-        def __init__(self, **kwargs) -> None:  # noqa: ANN003
-            self.kwargs = kwargs
-            self.requests: list[object] = []
-
-        def add_request(self, request) -> None:  # noqa: ANN001
-            self.requests.append(request)
-
-    class FakeBatchRequestContext:
-        def __init__(self, **kwargs) -> None:  # noqa: ANN003
-            self.kwargs = kwargs
-
-    class FakeStore:
-        async def store(self, context) -> None:  # noqa: ANN001
-            stored_contexts.append(context)
-
-    handler = DummyBatchHandler()
-    monkeypatch.setitem(
-        sys.modules,
-        "headroom.ccr",
-        SimpleNamespace(
-            BatchContext=FakeBatchContext,
-            BatchRequestContext=FakeBatchRequestContext,
-            get_batch_context_store=lambda: FakeStore(),
-        ),
-    )
-
-    await handler._store_google_batch_context(
-        "batches/456",
-        [
-            {
-                "request": {
-                    "contents": [{"parts": [{"text": "hello"}]}],
-                    "systemInstruction": {"parts": ["bad"]},
-                }
-            }
-        ],
-        "gemini-2.0",
-        None,
-    )
-
-    context = stored_contexts[0]
-    assert context.kwargs["api_key"] is None
-    assert context.requests[0].kwargs["custom_id"] == ""
-    assert context.requests[0].kwargs["system_instruction"] is None
 
 
 @pytest.mark.asyncio

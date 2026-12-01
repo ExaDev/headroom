@@ -15,6 +15,7 @@ upstream as a synthetic Headroom field.
 
 from __future__ import annotations
 
+import codecs
 import copy
 import json
 import re
@@ -58,6 +59,13 @@ _ACCUMULATED_FIELDS = {
     "text_delta": "text",
     "input_json_delta": "_partial_json",
     "thinking_delta": "thinking",
+}
+# What a non-streaming Message carries for block types whose stream form adds
+# placeholders: a thinking ``content_block_start`` carries
+# ``estimated_tokens: null``, which the Message schema lacks.
+_MESSAGE_BLOCK_FIELDS: dict[str, frozenset[str]] = {
+    "thinking": frozenset({"type", "thinking", "signature"}),
+    "redacted_thinking": frozenset({"type", "data"}),
 }
 _KNOWN_MESSAGE_FIELDS = frozenset(
     {
@@ -161,6 +169,22 @@ def _split_frames(raw: bytes) -> list[bytes]:
         start = end
     if raw[start:].strip():
         frames.append(raw[start:])
+    return frames
+
+
+def _decoded_frames(raw_sse_bytes: bytes) -> list[_SSEFrame]:
+    """Split closed SSE bytes into frames and decode each frame's payload.
+
+    A stream may open with one UTF-8 byte-order mark, which an SSE parser
+    skips (#4255). It is ignored only for decoding the first frame; the frame
+    keeps its original bytes so opaque replay stays byte-identical.
+    """
+
+    has_bom = raw_sse_bytes.startswith(codecs.BOM_UTF8)
+    frames: list[_SSEFrame] = []
+    for position, raw in enumerate(_split_frames(raw_sse_bytes)):
+        decodable = raw.removeprefix(codecs.BOM_UTF8) if has_bom and position == 0 else raw
+        frames.append(_SSEFrame(raw, *_json_payload(decodable)))
     return frames
 
 
@@ -421,7 +445,11 @@ def _response_from_events(frames: list[_SSEFrame]) -> _Reconstruction:
                         response[key] = copy.deepcopy(delta[key])
                 extensions.message_delta_delta.update(_extensions(delta, _MESSAGE_DELTA_FIELDS))
             if isinstance(usage, dict):
-                response.setdefault("usage", {}).update(copy.deepcopy(usage))
+                # Merged the way the Anthropic SDK's MessageStream does: a null
+                # count here never overwrites the one message_start reported.
+                response.setdefault("usage", {}).update(
+                    {key: copy.deepcopy(value) for key, value in usage.items() if value is not None}
+                )
                 for key in usage:
                     if key not in extensions.message_delta_usage_keys:
                         extensions.message_delta_usage_keys.append(key)
@@ -475,7 +503,7 @@ class AnthropicSSEEnvelope:
             every original frame needed for loss-minimizing replay.
         """
 
-        frames = [_SSEFrame(raw, *_json_payload(raw)) for raw in _split_frames(raw_sse_bytes)]
+        frames = _decoded_frames(raw_sse_bytes)
         reconstruction = _response_from_events(frames)
 
         # Anything the reconstruction did not consume is replayed verbatim.
@@ -682,3 +710,50 @@ def render_anthropic_sse_response(response: dict[str, Any]) -> list[bytes]:
     """
 
     return _render_known_response(response)
+
+
+def fold_anthropic_stream(raw_sse_bytes: bytes) -> dict[str, Any] | None:
+    """Fold a whole Anthropic event stream into the body ``stream: false`` returns.
+
+    Blocks are accumulated as the Anthropic SDK's ``MessageStream`` does (see
+    ``_response_from_events``), then trimmed to the non-streaming Message
+    shape: a null member leaves every block, and thinking blocks keep only
+    their schema. The proxy's own continuations resend these blocks as
+    history, and Anthropic rejects a block carrying a stream-only member with
+    400 "Extra inputs are not permitted".
+
+    Args:
+        raw_sse_bytes: The complete Anthropic SSE reply.
+
+    Returns:
+        The Message; the stream's ``error`` event when it carried one (the
+        same shape as an Anthropic HTTP error body); or None when the stream
+        ended before ``message_stop`` or with a block still open.
+
+    Raises:
+        ValueError: The stream is complete but holds a known event this
+            module cannot fold, such as a delta type it does not know.
+    """
+
+    envelope = AnthropicSSEEnvelope.parse(raw_sse_bytes)
+    if envelope.saw_error:
+        for frame in _decoded_frames(raw_sse_bytes):
+            if frame.event_type == "error" and frame.payload is not None:
+                return frame.payload
+    if not envelope.is_complete():
+        return None
+    if envelope.saw_unreconstructable_frame:
+        raise ValueError("the event stream holds a frame that cannot be folded")
+    message = envelope.message
+    content = []
+    for block in message["content"]:
+        fields = _MESSAGE_BLOCK_FIELDS.get(block.get("type"))
+        content.append(
+            {
+                key: value
+                for key, value in block.items()
+                if value is not None and (fields is None or key in fields)
+            }
+        )
+    message["content"] = content
+    return message

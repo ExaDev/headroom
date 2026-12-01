@@ -364,8 +364,9 @@ def _responses_body() -> dict[str, object]:
 @pytest.mark.parametrize(
     ("user_agent", "expected"),
     [
-        ("opencode/0.4.2", {"client": "opencode"}),
-        ("codex-cli/1.2.3", {"client": "codex"}),
+        # No conversation id in the body or headers: hooks get no conversation.
+        ("opencode/0.4.2", {"client": "opencode", "conversation": None}),
+        ("codex-cli/1.2.3", {"client": "codex", "conversation": None}),
     ],
 )
 def test_native_responses_route_carries_the_client_decision(
@@ -376,6 +377,10 @@ def test_native_responses_route_carries_the_client_decision(
     Deleting the kwargs splat at the native call site leaves every other test in
     this file green; this one fails.
     """
+    from headroom.proxy.output_savings import conversation_key_from_body
+
+    # No session header and no previous response: the holdout key is the body's.
+    expected = {**expected, "output_arm_key": conversation_key_from_body(_responses_body())}
     for client, seen, transport in _native_responses_client():
         response = client.post(
             "/v1/responses",
@@ -449,5 +454,7 @@ def test_websocket_route_carries_the_client_decision(
 
     assert seen, "the Responses compressor was never reached on the WS path"
     assert {
-        k: v for k, v in seen[0].items() if k not in {"timing", "deadline_started_at"}
+        k: v
+        for k, v in seen[0].items()
+        if k not in {"timing", "deadline_started_at", "savings_tags"}
     } == expected

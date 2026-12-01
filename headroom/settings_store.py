@@ -154,6 +154,16 @@ SETTINGS: tuple[SettingField, ...] = (
         tier="basic",
     ),
     SettingField(
+        "HEADROOM_NO_CCR_RESPONSE_HANDLING",
+        "no_ccr_response_handling",
+        "Disable CCR response handling",
+        "Compression",
+        "bool",
+        default=False,
+        help="Disable CCR response buffering while preserving retrieval tool and marker settings.",
+        tier="advanced",
+    ),
+    SettingField(
         "HEADROOM_CCR_INLINE_RESOLVE",
         "ccr_inline_resolve",
         "Resolve CCR markers inline",
@@ -165,6 +175,32 @@ SETTINGS: tuple[SettingField, ...] = (
             "relying on headroom_retrieve tool calls. For callers with no "
             "tool-call round-trip (e.g. a LiteLLM guardrail/proxy hop). "
             "Non-streaming responses only."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
+        "HEADROOM_CCR_BUFFERED_CHAT_STREAMING",
+        "ccr_buffered_chat_streaming",
+        "Buffered CCR for streaming chat",
+        "Compression",
+        "bool",
+        default=False,
+        help=(
+            "Answer retrieval calls on streaming Chat Completions by buffering "
+            "turns that carry CCR markers. Buffered text arrives all at once."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
+        "HEADROOM_CCR_INJECT_SYSTEM_INSTRUCTIONS",
+        "ccr_inject_system_instructions",
+        "Inject CCR system instructions",
+        "Compression",
+        "bool",
+        default=False,
+        help=(
+            "Append compressed context instructions to the system message "
+            "listing active CCR retrieval hashes."
         ),
         tier="advanced",
     ),
@@ -1058,6 +1094,11 @@ def env_came_from_store(name: str, env: Mapping[str, str] = os.environ) -> bool:
     return recorded is not None and env.get(name) == recorded
 
 
+def seeded_environment() -> dict[str, str]:
+    """The env vars Headroom inserted from the stored settings and that still hold that value, with their values."""
+    return {name: value for name, value in _stored_env().items() if os.environ.get(name) == value}
+
+
 def apply_to_environ(values: dict[str, Any]) -> None:
     """``setdefault`` each stored value into ``os.environ`` (explicit export wins), recording what it supplied in :data:`STORED_ENV_MARKER`."""
     supplied: dict[str, str] = {}
@@ -1150,6 +1191,13 @@ def to_schema(
     effective = {**environment_effective, **runtime}
     fields: list[dict[str, Any]] = []
     for field in SETTINGS:
+        # An env var is an operator export only when Headroom did not put it
+        # there. The startup seed is recorded when it happens (see
+        # ``STORED_ENV_MARKER``), so the answer does not depend on how the value
+        # compares with the settings file: a value saved after the seed is still
+        # Headroom's own seed, and an operator export that matches the stored
+        # text is still an export.
+        env_raw = os.environ.get(field.env)
         fields.append(
             {
                 "key": field.key,
@@ -1166,8 +1214,8 @@ def to_schema(
                 "maximum": field.maximum,
                 "tier": field.tier,
                 "env_override": (
-                    bool(os.environ.get(field.env))
-                    or _env_overrides_blank(field, os.environ.get(field.env))
+                    (bool(env_raw) and not env_came_from_store(field.env))
+                    or _env_overrides_blank(field, env_raw)
                 )
                 and field.env not in env_override_exclusions,
                 "runtime_override": field.key in runtime

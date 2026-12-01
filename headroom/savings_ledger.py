@@ -48,6 +48,7 @@ aggregate under.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -55,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom import paths as _paths
+from headroom.log_safety import WarnOnce, describe_exception, safe_id
 
 # Reuse the proxy tracker's pricing + normalization so MCP and proxy events
 # bucket models identically and price them through one implementation.
@@ -74,6 +76,26 @@ try:
     _HAS_FCNTL = True
 except ImportError:
     _HAS_FCNTL = False
+
+logger = logging.getLogger(__name__)
+
+# The first failed append to each ledger path is a WARNING so an unwritable
+# ledger is visible; repeats drop to DEBUG so a persistent failure cannot flood
+# logs. A successful append re-arms the path.
+_append_warnings = WarnOnce(64, "unwritable savings ledgers")
+
+
+def _warn_append_failure(target: Path, exc: BaseException) -> None:
+    if _append_warnings.first(str(target), logger):
+        logger.warning(
+            "savings ledger: append to %s failed: %s; savings will not be recorded. "
+            "Make the directory writable or set HEADROOM_SAVINGS_EVENTS_PATH.",
+            target,
+            describe_exception(exc),
+        )
+    else:
+        logger.debug("savings ledger: append to %s failed: %s", target, describe_exception(exc))
+
 
 SCHEMA_VERSION = 3
 UNKNOWN = "unknown"
@@ -207,8 +229,14 @@ def _price_event(
     line. Never raises — a ledger append must not fail because pricing did.
     """
     try:
-        from headroom.pricing.counterfactual import CacheMix, Region, price_savings
-    except Exception:  # pragma: no cover - defensive
+        from headroom.pricing.counterfactual import (
+            CacheMix,
+            Region,
+            long_context_threshold,
+            price_savings,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("savings ledger: pricing module failed to import: %s", describe_exception(exc))
         return None
 
     cache = event.get("cache") or {}
@@ -226,7 +254,10 @@ def _price_event(
     # every v1 and MCP-tool event means. `saved_compression` is still read when
     # present so an externally-written or older v2 line round-trips.
     tool_schema = min(_nonneg_int(event.get("saved_tool_schema", 0)), saved)
-    compression = _nonneg_int(event.get("saved_compression", saved - tool_schema))
+    replayed = min(_nonneg_int(event.get("saved_replayed", 0)), saved - tool_schema)
+    compression = max(
+        0, _nonneg_int(event.get("saved_compression", saved - tool_schema)) - replayed
+    )
     model = str(event.get("model") or UNKNOWN)
     provider = event.get("provider")
 
@@ -234,9 +265,20 @@ def _price_event(
         total = 0.0
         total_list = 0.0
         bases: list[str] = []
-        for tokens, region in (
-            (compression, Region.LIVE_ZONE),
-            (tool_schema, Region.PREFIX),
+        # Removed tokens are valued at the tier the UNCOMPRESSED prompt would
+        # have been billed in: compression that kept a request under the
+        # model's long-context threshold saved them at the long rates.
+        threshold = long_context_threshold(model)
+        billed_long = mix.is_long_context(threshold=threshold)
+        would_be_long = billed_long or (
+            mix.has_signal() and mix.normalized().billed + compression + replayed > threshold
+        )
+        # A replayed token with no observed mix earns nothing: a cache read
+        # cannot be told from a re-write. It stays in the list figure.
+        for tokens, region, earns, long_tier in (
+            (compression, Region.LIVE_ZONE, True, would_be_long),
+            (tool_schema, Region.PREFIX, True, billed_long),
+            (replayed, Region.HISTORY, mix.has_signal(), would_be_long),
         ):
             if tokens <= 0:
                 continue
@@ -245,13 +287,20 @@ def _price_event(
                 model=model,
                 mix=mix,
                 region=region,
+                long_context=long_tier,
                 provider=provider,
                 fallback_rate_per_token=fallback_rate,
             )
-            total += priced.usd
+            if earns:
+                total += priced.usd
             total_list += priced.usd_list
             bases.append(priced.basis)
-    except Exception:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug(
+            "savings ledger: pricing failed for model=%s: %s",
+            safe_id(model),
+            describe_exception(exc),
+        )
         return None
 
     if not bases:
@@ -277,6 +326,7 @@ def record_savings_event(
     # exactly the events it always did, priced at list and labelled as such.
     saved_compression: Any = None,
     saved_tool_schema: Any = None,
+    saved_replayed: Any = 0,
     cache_read_tokens: Any = 0,
     cache_write_tokens: Any = 0,
     cache_write_5m_tokens: Any = 0,
@@ -375,6 +425,11 @@ def record_savings_event(
     split = _coerce_split(saved, saved_compression, saved_tool_schema)
     if split is not None:
         event["saved_tool_schema"] = split[1]
+    # The share of ``saved`` an earlier turn of the conversation already
+    # removed: priced as cached prefix, and not compression of new input.
+    replayed = min(_nonneg_int(saved_replayed), saved)
+    if replayed:
+        event["saved_replayed"] = replayed
 
     # Short keys, and zero-valued ones omitted entirely. This file gets one line
     # per request and is capped at 1 MB before compaction, so field names and
@@ -412,6 +467,10 @@ def record_savings_event(
             # caller did not pin `cost_usd` itself.
             if cost_usd is None:
                 event["cost_usd"] = round(list_usd, 6)
+    elif replayed:
+        # No breakdown, so the replayed share earns nothing. Say so on the
+        # event, or readers fall back to its list price.
+        event["cost_effective_usd"] = round(cost * (saved - replayed) / saved, 6)
 
     if not _paths.persistence_allowed("savings ledger"):
         return False
@@ -427,9 +486,11 @@ def record_savings_event(
             finally:
                 if _HAS_FCNTL and fcntl is not None:
                     fcntl.flock(handle, fcntl.LOCK_UN)
-    except Exception:
+    except Exception as exc:
+        _warn_append_failure(target, exc)
         return False
 
+    _append_warnings.forget(str(target))
     _maybe_compact(target)
     return True
 
@@ -469,7 +530,13 @@ def _read_events(
             finally:
                 if _HAS_FCNTL and fcntl is not None:
                     fcntl.flock(handle, fcntl.LOCK_UN)
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "savings ledger: could not read %s: %s. Check that it is a readable file, "
+            "or set HEADROOM_SAVINGS_EVENTS_PATH.",
+            target,
+            describe_exception(exc),
+        )
         return []
     return events
 
@@ -568,7 +635,8 @@ def _weakest(existing: str | None, incoming: str | None) -> str | None:
         from headroom.pricing.counterfactual import weakest_basis
 
         return weakest_basis(existing, incoming)
-    except Exception:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("savings ledger: could not compare pricing bases: %s", describe_exception(exc))
         return existing
 
 
@@ -670,7 +738,10 @@ def aggregate_savings(
         if event.get("new_input") is not None:
             try:
                 new_input = max(int(event.get("new_input") or 0), 0)
-                deferred = max(int(event.get("deferred", 0) or 0), 0)
+                # Replayed tokens are not compression of new input either.
+                deferred = max(int(event.get("deferred", 0) or 0), 0) + _nonneg_int(
+                    event.get("saved_replayed", 0)
+                )
             except (TypeError, ValueError):
                 new_input = None
 
@@ -773,7 +844,8 @@ def _maybe_compact(target: Path) -> None:
             finally:
                 if _HAS_FCNTL and fcntl is not None:
                     fcntl.flock(handle, fcntl.LOCK_UN)
-    except Exception:
+    except Exception as exc:
+        logger.debug("savings ledger: compaction of %s failed: %s", target, describe_exception(exc))
         return
 
 
