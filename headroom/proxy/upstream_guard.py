@@ -693,9 +693,7 @@ class _AllowlistFiles:
         logger.warning(
             "%s: cannot read %s (%s). Until it can be read, only the entries in "
             "%s are allowlisted (none when it is unset). Any other "
-            "x-headroom-base-url is not used: /v1/messages, /v1/alpha/search and "
-            "the catch-all passthrough answer 400, and the OpenAI chat-completions "
-            "and responses handlers send the request to the configured upstream.",
+            "x-headroom-base-url is rejected with 400 on every route that reads it.",
             file_env,
             _logged_path(path),
             reason,

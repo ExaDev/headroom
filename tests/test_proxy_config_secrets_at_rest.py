@@ -107,7 +107,7 @@ def test_failed_startup_removes_the_secrets_file_and_restores_the_environment(
     import tempfile
 
     from headroom.proxy import server
-    from headroom.proxy.unix_socket import UnixSocketUnusableError
+    from headroom.proxy.unix_socket import UnixSocketInUseError
 
     secrets_dir = tmp_path / "tmp"
     secrets_dir.mkdir()
@@ -117,7 +117,7 @@ def test_failed_startup_removes_the_secrets_file_and_restores_the_environment(
     not_a_socket = tmp_path / "proxy.sock"
     not_a_socket.write_text("regular file", encoding="utf-8")
 
-    with pytest.raises(UnixSocketUnusableError):
+    with pytest.raises(UnixSocketInUseError):
         server.run_server(
             ProxyConfig(proxy_token="FAKE-PROXYTOKEN", uds=str(not_a_socket)),
             workers=2,

@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # No checkout: running no pull request code is what makes the pull_request_target trigger safe.
-      - uses: ExaDev/merge-when-green@v1
+      - uses: ExaDev/merge-when-green@41179c2e3a05bb5bcbf54fb5d4b500622c61b133 # v1
         with:
           ssh-key: ${{ secrets.DEPLOY_KEY }}
           merge-method: fast-forward
