@@ -31,3 +31,5 @@ jobs:
           ssh-key: ${{ secrets.DEPLOY_KEY }}
           merge-method: fast-forward
           required-check: Required Checks
+          # A reconcile pull request exists to merge upstream into the trunk, so it holds a merge commit by design; every other pull request stays linear.
+          allow-merge-commits: ${{ startsWith(github.event.pull_request.head.ref || github.event.workflow_run.head_branch, 'reconcile/upstream-') }}
